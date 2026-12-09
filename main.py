@@ -15,7 +15,9 @@ from docx.shared import Pt, RGBColor
 LOG_FILE = "listing_from_project.log"
 SETTINGS_FILE = "listing_settings.json"
 LOGGER = logging.getLogger(__name__)
+EMPTY_LISTING = "Не найдено файлов для обработки (возможно, все игнорируются)"
 DEFAULT_SETTINGS = {
+    "output_format": "docx",
     "document": {
         "title": "Листинг проекта",
         "title_font_name": "Times New Roman",
@@ -273,14 +275,9 @@ def log_walk_error(error):
     LOGGER.error("Ошибка обхода директории %s: %s", path, error)
 
 
-def add_file_info_to_doc(directory, doc, use_two_columns=False, ignore_patterns=None, settings=None):
-    # Рекурсивно проходит по директориям, получает имена и содержимое файлов и добавляет их в документ
-    if ignore_patterns is None:
-        ignore_patterns = []
-    if settings is None:
-        settings = DEFAULT_SETTINGS
-
+def collect_files(directory, ignore_patterns, output_file=None):
     all_files = []
+    existing_output = output_file if output_file and os.path.exists(output_file) else None
 
     # Сначала собираем все файлы с учетом игнорирования
     for root, dirs, files in os.walk(directory, onerror=log_walk_error):
@@ -299,16 +296,24 @@ def add_file_info_to_doc(directory, doc, use_two_columns=False, ignore_patterns=
                 if should_ignore(file_path, ignore_patterns, False):
                     LOGGER.info("Игнорируем: %s", file_path)
                     continue
+                if existing_output and os.path.samefile(file_path, existing_output):
+                    continue
 
                 file_content = get_file_content(file_path)
-                sanitized_content = sanitize_text(file_content)
-                all_files.append((file_path, file, sanitized_content))
+                all_files.append((file_path, file, file_content))
             except Exception as e:
                 LOGGER.exception("Ошибка обработки файла %s: %s", file_path, e)
                 all_files.append((file_path, file, f"Ошибка обработки файла {file_path}: {e}"))
 
+    return all_files
+
+
+def add_file_info_to_doc(directory, doc, use_two_columns=False, ignore_patterns=None, settings=None, output_file=None):
+    if settings is None:
+        settings = DEFAULT_SETTINGS
+    all_files = collect_files(directory, ignore_patterns, output_file)
     if not all_files:
-        doc.add_paragraph("Не найдено файлов для обработки (возможно, все игнорируются)")
+        doc.add_paragraph(EMPTY_LISTING)
         return
 
     mode_settings = settings["two_columns"] if use_two_columns else settings["one_column"]
@@ -316,7 +321,7 @@ def add_file_info_to_doc(directory, doc, use_two_columns=False, ignore_patterns=
 
     for file_number, (file_path, file_name, content) in enumerate(all_files, start=1):
         try:
-            add_file_to_doc(doc, file_name, content, file_number, mode_settings, file_settings)
+            add_file_to_doc(doc, file_name, sanitize_text(content), file_number, mode_settings, file_settings)
         except Exception as e:
             LOGGER.exception("Ошибка добавления файла %s в документ: %s", file_path, e)
             add_file_to_doc(
@@ -329,10 +334,44 @@ def add_file_info_to_doc(directory, doc, use_two_columns=False, ignore_patterns=
             )
 
 
-def main(target_directory, output_file, use_two_columns=False):
+def save_txt(directory, output_file, ignore_patterns, settings):
+    files = collect_files(directory, ignore_patterns, output_file)
+    file_settings = settings["files"]
+    with open(output_file, 'w', encoding='utf-8') as listing:
+        listing.write(f"{settings['document']['title']}\n")
+        listing.write(f"Директория: {directory}\nПравил игнорирования: {len(ignore_patterns)}\n\n")
+        if not files:
+            listing.write(EMPTY_LISTING + "\n")
+        for number, (_, name, content) in enumerate(files, start=1):
+            listing.write(build_file_heading(name, number, file_settings) + "\n")
+            listing.write(content)
+            if not content.endswith('\n'):
+                listing.write('\n')
+            if file_settings["add_blank_line_after_file"]:
+                listing.write('\n')
+
+
+def get_output_format(settings):
+    value = settings["output_format"]
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value.startswith('.'):
+            value = value[1:]
+    if value not in ("docx", "txt"):
+        raise ValueError(f"Неизвестный output_format {value!r}. Допустимые значения: docx, txt")
+    return value
+
+
+def main(target_directory, output_file, use_two_columns=False, settings=None):
     configure_logging()
     LOGGER.info("Начинаем обработку директории %s", target_directory)
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
+    output_format = get_output_format(settings)
+    stem, extension = os.path.splitext(output_file)
+    if extension.lower() != f".{output_format}":
+        base = stem if extension.lower() in (".docx", ".txt") else os.fspath(output_file)
+        output_file = f"{base}.{output_format}"
 
     # Главная функция, создает документ, добавляет в него информацию о файлах и сохраняет его
     # Загружаем правила игнорирования
@@ -344,6 +383,11 @@ def main(target_directory, output_file, use_two_columns=False):
         ignore_patterns = []
 
     try:
+        if output_format == "txt":
+            save_txt(target_directory, output_file, ignore_patterns, settings)
+            LOGGER.info("Информация о файлах сохранена в '%s'", output_file)
+            return
+
         doc = docx.Document()
         document_settings = settings["document"]
         layout_settings = settings["layout"]
@@ -380,7 +424,7 @@ def main(target_directory, output_file, use_two_columns=False):
                 layout_settings.get("two_columns_spacing_inches", 0.25),
             )
 
-        add_file_info_to_doc(target_directory, doc, use_two_columns, ignore_patterns, settings)
+        add_file_info_to_doc(target_directory, doc, use_two_columns, ignore_patterns, settings, output_file)
         doc.save(output_file)
         LOGGER.info("Информация о файлах сохранена в '%s'", output_file)
         if use_two_columns:
@@ -410,10 +454,17 @@ def ask_yes_no_question(question):
 
 
 if __name__ == "__main__":
+    configure_logging()
+    settings = load_settings()
+    try:
+        output_format = get_output_format(settings)
+    except ValueError as error:
+        sys.exit(str(error))
     target_directory = input("Введите путь к директории: ")  # Запрашиваем путь к директории у пользователя
-    output_file = input("Введите имя выходного файла Word (.docx): ")  # Запрашиваем имя выходного файла
+    output_file = input(f"Введите имя выходного файла (.{output_format}): ")
 
-    # Спрашиваем о двухколоночном режиме
-    use_two_columns = ask_yes_no_question("Использовать двухколоночный режим для экономии места?")
+    use_two_columns = output_format == "docx" and ask_yes_no_question(
+        "Использовать двухколоночный режим для экономии места?"
+    )
 
-    main(target_directory, output_file, use_two_columns)
+    main(target_directory, output_file, use_two_columns, settings)
